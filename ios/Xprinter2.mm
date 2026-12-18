@@ -55,35 +55,41 @@ RCT_EXPORT_METHOD(connect:(nonnull NSNumber *)connType address:(NSString *)addre
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 {
-    _connectionResolve = resolve;
-    _connectionReject = reject;
-    _currentConnectionType = [connType integerValue];
+    @try {
+        _connectionResolve = resolve;
+        _connectionReject = reject;
+        _currentConnectionType = [connType integerValue];
 
-    // Disconnect existing connections
-    if (_wifiManager.isConnect) {
-        [_wifiManager disconnect];
-    }
-    if (_bleManager.isConnecting) {
-        [_bleManager disconnectRootPeripheral];
-    }
+        // Disconnect existing connections
+        if (_wifiManager.isConnect) {
+            [_wifiManager disconnect];
+        }
+        if (_bleManager.isConnecting) {
+            [_bleManager disconnectRootPeripheral];
+        }
 
-    switch ([connType integerValue]) {
-        case 0: { // USB - Not supported on iOS
-            reject(@"UNSUPPORTED", @"USB connection is not supported on iOS", nil);
-            break;
+        switch ([connType integerValue]) {
+            case 0: { // USB - Not supported on iOS
+                reject(@"UNSUPPORTED", @"USB connection is not supported on iOS", nil);
+                break;
+            }
+            case 1: { // WiFi
+                [_wifiManager connectWithHost:address port:9100];
+                break;
+            }
+            case 2: { // Bluetooth
+                [self connectBluetooth:address];
+                break;
+            }
+            default: {
+                reject(@"INVALID_TYPE", @"Invalid connection type", nil);
+                break;
+            }
         }
-        case 1: { // WiFi
-            [_wifiManager connectWithHost:address port:9100];
-            break;
-        }
-        case 2: { // Bluetooth
-            [self connectBluetooth:address];
-            break;
-        }
-        default: {
-            reject(@"INVALID_TYPE", @"Invalid connection type", nil);
-            break;
-        }
+    }
+    @catch (NSException *exception) {
+        [self resetConnectionFlags];
+        reject(@"CONNECTION_ERROR", exception.reason ?: exception.name, nil);
     }
 }
 
@@ -197,171 +203,193 @@ RCT_EXPORT_METHOD(discovery:(nonnull NSNumber *)connType
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 {
-    _discoveryResolve = resolve;
-    _discoveryReject = reject;
+    @try {
+        _discoveryResolve = resolve;
+        _discoveryReject = reject;
     
-    switch ([connType integerValue]) {
-        case 0: { // USB - Not supported on iOS
-            reject(@"UNSUPPORTED", @"USB discovery is not supported on iOS", nil);
-            break;
-        }
-        case 1: { // WiFi
-            [_wifiManager closeUdpSocket];
-            if ([_wifiManager createUdpSocket]) {
-                [_wifiManager sendFindCmd:^(PrinterProfile *printer) {
-                    NSLog(@"Found WiFi printer: %@", printer.getIPString);
-                    if (_discoveryResolve) {
-                        _discoveryResolve(printer.getIPString);
-                        _discoveryResolve = nil;
-                        _discoveryReject = nil;
-                    }
-                }];
+        switch ([connType integerValue]) {
+            case 0: { // USB - Not supported on iOS
+                reject(@"UNSUPPORTED", @"USB discovery is not supported on iOS", nil);
+                break;
+            }
+            case 1: { // WiFi
+                [_wifiManager closeUdpSocket];
+                if ([_wifiManager createUdpSocket]) {
+                    [_wifiManager sendFindCmd:^(PrinterProfile *printer) {
+                        NSLog(@"Found WiFi printer: %@", printer.getIPString);
+                        if (_discoveryResolve) {
+                            _discoveryResolve(printer.getIPString);
+                            _discoveryResolve = nil;
+                            _discoveryReject = nil;
+                        }
+                    }];
                 
-                // Set timeout for discovery
+                    // Set timeout for discovery
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (_discoveryReject) {
+                            _discoveryReject(@"TIMEOUT", @"Discovery timeout", nil);
+                            _discoveryResolve = nil;
+                            _discoveryReject = nil;
+                        }
+                    });
+                } else {
+                    reject(@"UDP_ERROR", @"Failed to create UDP socket", nil);
+                }
+                break;
+            }
+            case 2: { // Bluetooth
+                [_discoveredPrinters removeAllObjects];
+                [_bleManager startScan];
+            
+                // Set timeout for Bluetooth discovery
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (_discoveryReject) {
-                        _discoveryReject(@"TIMEOUT", @"Discovery timeout", nil);
+                    [_bleManager stopScan];
+                    if (_discoveryReject && _discoveredPrinters.count == 0) {
+                        _discoveryReject(@"NO_DEVICES", @"No Bluetooth devices found", nil);
                         _discoveryResolve = nil;
                         _discoveryReject = nil;
                     }
                 });
-            } else {
-                reject(@"UDP_ERROR", @"Failed to create UDP socket", nil);
+                break;
             }
-            break;
+            default: {
+                reject(@"INVALID_TYPE", @"Invalid connection type", nil);
+                break;
+            }
         }
-        case 2: { // Bluetooth
-            [_discoveredPrinters removeAllObjects];
-            [_bleManager startScan];
-            
-            // Set timeout for Bluetooth discovery
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [_bleManager stopScan];
-                if (_discoveryReject && _discoveredPrinters.count == 0) {
-                    _discoveryReject(@"NO_DEVICES", @"No Bluetooth devices found", nil);
-                    _discoveryResolve = nil;
-                    _discoveryReject = nil;
-                }
-            });
-            break;
-        }
-        default: {
-            reject(@"INVALID_TYPE", @"Invalid connection type", nil);
-            break;
-        }
+    }
+    @catch (NSException *exception) {
+        _discoveryResolve = nil;
+        _discoveryReject = nil;
+        reject(@"DISCOVERY_ERROR", exception.reason ?: exception.name, nil);
     }
 }
 
 RCT_EXPORT_METHOD(printerStatus:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 {
-    if (_currentConnectionType == 1) {
-        // WiFi connection
-        if ([_wifiManager printerIsConnect]) {
-            [_wifiManager printerStatus:^(NSData *status) {
-                if (status.length == 0) {
-                    resolve(@(-1)); // No response
-                } else if (status.length == 1) {
-                    const Byte *byte = (Byte *)[status bytes];
-                    unsigned statusCode = byte[0];
-                    resolve(@(statusCode));
-                } else {
-                    resolve(@(-2)); // Invalid response
-                }
-            }];
-        } else if (_tscWifiManager.isConnect) {
-            [_tscWifiManager printerStatus:^(NSData *status) {
-                if (status.length == 0) {
-                    resolve(@(-1)); // No response
-                } else if (status.length == 1) {
-                    const Byte *byte = (Byte *)[status bytes];
-                    unsigned statusCode = byte[0];
-                    resolve(@(statusCode));
-                } else {
-                    resolve(@(-2)); // Invalid response
-                }
-            }];
+    @try {
+        if (_currentConnectionType == 1) {
+            // WiFi connection
+            if ([_wifiManager printerIsConnect]) {
+                [_wifiManager printerStatus:^(NSData *status) {
+                    if (status.length == 0) {
+                        resolve(@(-1)); // No response
+                    } else if (status.length == 1) {
+                        const Byte *byte = (Byte *)[status bytes];
+                        unsigned statusCode = byte[0];
+                        resolve(@(statusCode));
+                    } else {
+                        resolve(@(-2)); // Invalid response
+                    }
+                }];
+            } else if (_tscWifiManager.isConnect) {
+                [_tscWifiManager printerStatus:^(NSData *status) {
+                    if (status.length == 0) {
+                        resolve(@(-1)); // No response
+                    } else if (status.length == 1) {
+                        const Byte *byte = (Byte *)[status bytes];
+                        unsigned statusCode = byte[0];
+                        resolve(@(statusCode));
+                    } else {
+                        resolve(@(-2)); // Invalid response
+                    }
+                }];
+            } else {
+                reject(@"NOT_CONNECTED", @"WiFi printer not connected", nil);
+            }
+        } else if (_currentConnectionType == 2) {
+            // Bluetooth connection
+            if ([_bleManager printerIsConnect]) {
+                [_bleManager printerStatus:^(NSData *status) {
+                    if (status.length == 0) {
+                        resolve(@(-1)); // No response
+                    } else if (status.length == 1) {
+                        const Byte *byte = (Byte *)[status bytes];
+                        unsigned statusCode = byte[0];
+                        resolve(@(statusCode));
+                    } else {
+                        resolve(@(-2)); // Invalid response
+                    }
+                }];
+            } else if (_tscBleManager.isConnecting) {
+                [_tscBleManager printerStatus:^(NSData *status) {
+                    if (status.length == 0) {
+                        resolve(@(-1)); // No response
+                    } else if (status.length == 1) {
+                        const Byte *byte = (Byte *)[status bytes];
+                        unsigned statusCode = byte[0];
+                        resolve(@(statusCode));
+                    } else {
+                        resolve(@(-2)); // Invalid response
+                    }
+                }];
+            } else {
+                reject(@"NOT_CONNECTED", @"Bluetooth printer not connected", nil);
+            }
         } else {
-            reject(@"NOT_CONNECTED", @"WiFi printer not connected", nil);
+            reject(@"NOT_CONNECTED", @"Printer not connected", nil);
         }
-    } else if (_currentConnectionType == 2) {
-        // Bluetooth connection
-        if ([_bleManager printerIsConnect]) {
-            [_bleManager printerStatus:^(NSData *status) {
-                if (status.length == 0) {
-                    resolve(@(-1)); // No response
-                } else if (status.length == 1) {
-                    const Byte *byte = (Byte *)[status bytes];
-                    unsigned statusCode = byte[0];
-                    resolve(@(statusCode));
-                } else {
-                    resolve(@(-2)); // Invalid response
-                }
-            }];
-        } else if (_tscBleManager.isConnecting) {
-            [_tscBleManager printerStatus:^(NSData *status) {
-                if (status.length == 0) {
-                    resolve(@(-1)); // No response
-                } else if (status.length == 1) {
-                    const Byte *byte = (Byte *)[status bytes];
-                    unsigned statusCode = byte[0];
-                    resolve(@(statusCode));
-                } else {
-                    resolve(@(-2)); // Invalid response
-                }
-            }];
-        } else {
-            reject(@"NOT_CONNECTED", @"Bluetooth printer not connected", nil);
-        }
-    } else {
-        reject(@"NOT_CONNECTED", @"Printer not connected", nil);
+    }
+    @catch (NSException *exception) {
+        reject(@"STATUS_ERROR", exception.reason ?: exception.name, nil);
     }
 }
 
 RCT_EXPORT_METHOD(isConnect:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 {
-    BOOL connected = NO;
+    @try {
+        BOOL connected = NO;
     
-    switch (_currentConnectionType) {
-        case 1: { // WiFi
-            connected = [_wifiManager printerIsConnect] || _tscWifiManager.isConnect;
-            break;
+        switch (_currentConnectionType) {
+            case 1: { // WiFi
+                connected = [_wifiManager printerIsConnect] || _tscWifiManager.isConnect;
+                break;
+            }
+            case 2: { // Bluetooth
+                connected = [_bleManager printerIsConnect] || _tscBleManager.isConnecting;
+                break;
+            }
+            default: {
+                connected = NO;
+                break;
+            }
         }
-        case 2: { // Bluetooth
-            connected = [_bleManager printerIsConnect] || _tscBleManager.isConnecting;
-            break;
-        }
-        default: {
-            connected = NO;
-            break;
-        }
+    
+        resolve(@(connected));
     }
-    
-    resolve(@(connected));
+    @catch (NSException *exception) {
+        reject(@"CONNECTION_STATUS_ERROR", exception.reason ?: exception.name, nil);
+    }
 }
 
 RCT_EXPORT_METHOD(setIp:(NSString *)address
                   resolve:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 {
-    if (_currentConnectionType == 1) {
-        // WiFi connection
-        if ([_wifiManager printerIsConnect]) {
-            // Parse IP address
-            NSArray *components = [address componentsSeparatedByString:@"."];
-            if (components.count == 4) {
-                // Set IP configuration (this is a simplified implementation)
-                [_wifiManager setIPConfigWithIP:address Mask:@"255.255.255.0" Gateway:@"192.168.1.1" DHCP:NO];
-                resolve(@(YES));
+    @try {
+        if (_currentConnectionType == 1) {
+            // WiFi connection
+            if ([_wifiManager printerIsConnect]) {
+                // Parse IP address
+                NSArray *components = [address componentsSeparatedByString:@"."];
+                if (components.count == 4) {
+                    // Set IP configuration (this is a simplified implementation)
+                    [_wifiManager setIPConfigWithIP:address Mask:@"255.255.255.0" Gateway:@"192.168.1.1" DHCP:NO];
+                    resolve(@(YES));
+                } else {
+                    reject(@"INVALID_IP", @"Invalid IP address format", nil);
+                }
             } else {
-                reject(@"INVALID_IP", @"Invalid IP address format", nil);
+                reject(@"NOT_CONNECTED", @"WiFi printer not connected", nil);
             }
         } else {
-            reject(@"NOT_CONNECTED", @"WiFi printer not connected", nil);
+            reject(@"NOT_SUPPORTED", @"IP setting only supported for WiFi connections", nil);
         }
-    } else {
-        reject(@"NOT_SUPPORTED", @"IP setting only supported for WiFi connections", nil);
+    }
+    @catch (NSException *exception) {
+        reject(@"SET_IP_ERROR", exception.reason ?: exception.name, nil);
     }
 }
 
@@ -371,29 +399,53 @@ RCT_EXPORT_METHOD(setIp:(NSString *)address
     return image;
 }
 
-RCT_EXPORT_METHOD(printBitmap:(NSString *)base64)
+// These methods run on the shared TurboModule queue. An NSException escaping a void method there
+// makes RN build the JS error off the JS thread and crashes the app, so every exception from the
+// printer SDK is caught here and returned as a rejection instead.
+RCT_EXPORT_METHOD(printBitmap:(NSString *)base64
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
 {
-    UIImage *img = [self imageFromBase64String:base64];
-    if (!img) {
-        NSLog(@"Failed to decode base64 image");
-        return;
-    }
+    @try {
+        UIImage *img = [self imageFromBase64String:base64];
+        if (!img) {
+            reject(@"INVALID_IMAGE", @"Failed to decode base64 image", nil);
+            return;
+        }
 
-    NSMutableData *dataM = [NSMutableData dataWithData:[POSCommand initializePrinter]];
-    [dataM appendData:[POSCommand selectAlignment:1]]; // Center alignment
-    [dataM appendData:[POSCommand printRasteBmpWithM:RasterNolmorWH andImage:img andType:Dithering]];
-    [dataM appendData:[POSCommand printAndFeedForwardWhitN:6]];
-    [dataM appendData:[POSCommand selectCutPageModelAndCutpage:1]];
-    
-    [self sendLabelData:dataM];
+        NSMutableData *dataM = [NSMutableData dataWithData:[POSCommand initializePrinter]];
+        [dataM appendData:[POSCommand selectAlignment:1]]; // Center alignment
+        [dataM appendData:[POSCommand printRasteBmpWithM:RasterNolmorWH andImage:img andType:Dithering]];
+        [dataM appendData:[POSCommand printAndFeedForwardWhitN:6]];
+        [dataM appendData:[POSCommand selectCutPageModelAndCutpage:1]];
+
+        if (![self sendLabelData:dataM]) {
+            reject(@"NOT_CONNECTED", @"No printer connected", nil);
+            return;
+        }
+        resolve(nil);
+    }
+    @catch (NSException *exception) {
+        reject(@"PRINT_ERROR", exception.reason ?: exception.name, nil);
+    }
 }
 
-RCT_EXPORT_METHOD(openCashBox)
+RCT_EXPORT_METHOD(openCashBox:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject)
 {
-    NSMutableData *dataM = [NSMutableData dataWithData:[POSCommand initializePrinter]];
-    [dataM appendData:[POSCommand creatCashBoxContorPulseWithM:0 andT1:30 andT2:255]];
-    
-    [self sendLabelData:dataM];
+    @try {
+        NSMutableData *dataM = [NSMutableData dataWithData:[POSCommand initializePrinter]];
+        [dataM appendData:[POSCommand creatCashBoxContorPulseWithM:0 andT1:30 andT2:255]];
+
+        if (![self sendLabelData:dataM]) {
+            reject(@"NOT_CONNECTED", @"No printer connected", nil);
+            return;
+        }
+        resolve(nil);
+    }
+    @catch (NSException *exception) {
+        reject(@"CASHBOX_ERROR", exception.reason ?: exception.name, nil);
+    }
 }
 
 // MARK: - Label Printing Methods
@@ -644,69 +696,82 @@ RCT_EXPORT_METHOD(printLabelImage:(NSString *)base64
     }
 }
 
-- (void)sendLabelData:(NSMutableData *)data {
+// Returns NO when no printer is connected, so nothing was sent
+- (BOOL)sendLabelData:(NSMutableData *)data {
     if (_currentConnectionType == 1) {
         // WiFi connection
         if ([_wifiManager printerIsConnect]) {
             [_wifiManager writeCommandWithData:data];
+            return YES;
         } else if (_tscWifiManager.isConnect) {
             [_tscWifiManager writeCommandWithData:data];
+            return YES;
         } else {
             NSLog(@"No WiFi printer connected for label printing");
+            return NO;
         }
     } else if (_currentConnectionType == 2) {
         // Bluetooth connection
         if ([_bleManager printerIsConnect]) {
             [_bleManager writeCommandWithData:data];
+            return YES;
         } else if (_tscBleManager.isConnecting) {
             [_tscBleManager writeCommandWithData:data];
+            return YES;
         } else {
             NSLog(@"No Bluetooth printer connected for label printing");
+            return NO;
         }
     } else {
         NSLog(@"No printer connected for label printing");
+        return NO;
     }
 }
 
 RCT_EXPORT_METHOD(disconnect:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject)
 {
-    BOOL disconnected = NO;
+    @try {
+        BOOL disconnected = NO;
     
-    switch (_currentConnectionType) {
-        case 1: { // WiFi
-            if ([_wifiManager printerIsConnect]) {
-                [_wifiManager disconnect];
-                disconnected = YES;
+        switch (_currentConnectionType) {
+            case 1: { // WiFi
+                if ([_wifiManager printerIsConnect]) {
+                    [_wifiManager disconnect];
+                    disconnected = YES;
+                }
+                if (_tscWifiManager.isConnect) {
+                    [_tscWifiManager disconnect];
+                    disconnected = YES;
+                }
+                break;
             }
-            if (_tscWifiManager.isConnect) {
-                [_tscWifiManager disconnect];
-                disconnected = YES;
+            case 2: { // Bluetooth
+                if ([_bleManager printerIsConnect]) {
+                    [_bleManager disconnectRootPeripheral];
+                    disconnected = YES;
+                }
+                if (_tscBleManager.isConnecting) {
+                    [_tscBleManager disconnectRootPeripheral];
+                    disconnected = YES;
+                }
+                break;
             }
-            break;
+            default: {
+                reject(@"NOT_CONNECTED", @"No active connection to disconnect", nil);
+                return;
+            }
         }
-        case 2: { // Bluetooth
-            if ([_bleManager printerIsConnect]) {
-                [_bleManager disconnectRootPeripheral];
-                disconnected = YES;
-            }
-            if (_tscBleManager.isConnecting) {
-                [_tscBleManager disconnectRootPeripheral];
-                disconnected = YES;
-            }
-            break;
-        }
-        default: {
+    
+        if (disconnected) {
+            _currentConnectionType = -1;
+            resolve(@(YES));
+        } else {
             reject(@"NOT_CONNECTED", @"No active connection to disconnect", nil);
-            return;
         }
     }
-    
-    if (disconnected) {
-        _currentConnectionType = -1;
-        resolve(@(YES));
-    } else {
-        reject(@"NOT_CONNECTED", @"No active connection to disconnect", nil);
+    @catch (NSException *exception) {
+        reject(@"DISCONNECT_ERROR", exception.reason ?: exception.name, nil);
     }
 }
 

@@ -109,32 +109,38 @@ class Xprinter2Module(reactContext: ReactApplicationContext) :
   }
 
   @ReactMethod
-  fun printBitmap(base64: String) {
+  fun printBitmap(base64: String, promise: Promise) {
     val bitmap = ImageUtils().base64ToBitmap(base64)
-    if (bitmap != null) {
-      try {
-        val printer = POSPrinter(curConnect)
-        // Print at the 80mm head's width so the SDK doesn't scale the image again: a 580 → 760
-        // upscale left the strokes uneven and wider than the paper
-        val imageUtils = ImageUtils()
-        val bitmapPrint = imageUtils.toMonochrome(imageUtils.resizeBitmap(bitmap, PRINT_WIDTH_DOTS))
-        printer.printBitmap(bitmapPrint, POSConst.ALIGNMENT_CENTER, PRINT_WIDTH_DOTS)
-        // The cutter sits above the print head: feed the end of the receipt past it first (as iOS does)
-        printer.feedLine(6)
-        printer.cutPaper()
-      } catch (e: Exception) {
-        e.printStackTrace()
-      }
+    if (bitmap == null) {
+      promise.reject("INVALID_IMAGE", "Failed to decode base64 image")
+      return
+    }
+    try {
+      val printer = POSPrinter(curConnect)
+      // Print at the 80mm head's width so the SDK doesn't scale the image again: a 580 → 760
+      // upscale left the strokes uneven and wider than the paper
+      val imageUtils = ImageUtils()
+      val bitmapPrint = imageUtils.toMonochrome(imageUtils.resizeBitmap(bitmap, PRINT_WIDTH_DOTS))
+      printer.printBitmap(bitmapPrint, POSConst.ALIGNMENT_CENTER, PRINT_WIDTH_DOTS)
+      // The cutter sits above the print head: feed the end of the receipt past it first (as iOS does)
+      printer.feedLine(6)
+      printer.cutPaper()
+      promise.resolve(null)
+    } catch (e: Exception) {
+      e.printStackTrace()
+      promise.reject("PRINT_ERROR", e.message, e)
     }
   }
 
   @ReactMethod
-  fun openCashBox() {
+  fun openCashBox(promise: Promise) {
     try {
       val printer = POSPrinter(curConnect)
       printer.openCashBox(POSConst.PIN_TWO)
+      promise.resolve(null)
     } catch (e: Exception) {
       e.printStackTrace()
+      promise.reject("CASHBOX_ERROR", e.message, e)
     }
   }
 
